@@ -1,0 +1,19 @@
+
+# Environmental Intelligence Agent
+# Initial dependency baseline - pending integrated validation
+
+# Agent and language model integration
+langchain==1.7.1
+langchain-ollama==1.2.0
+
+# Orchestration and persistent memory
+langgraph==1.3.6
+langgraph-checkpoint-sqlite==3.2.0
+aiosqlite==0.22.1
+
+# Model Context Protocol
+langchain-mcp-adapters==0.3.2
+mcp==1.30.0
+
+# Asynchronous HTTP client
+httpx
