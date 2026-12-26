@@ -16,4 +16,4 @@ langchain-mcp-adapters==0.3.2
 mcp==1.30.0
 
 # Asynchronous HTTP client
-httpx
+httpx==0.29.0
