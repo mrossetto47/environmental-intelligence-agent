@@ -69,6 +69,28 @@ AUSENCIA = re.compile(
     r"|existe(?:m)?|est[aá] cadastrada?|h[aá] (?:resultados|registros))\b"
     r"|\b(?:localidade|cidade)\s+inexistente\b", re.IGNORECASE,
 )
+# M7: sinais explícitos e limitados. Não constituem uma classificação
+# universal de intenção nem uma verificação de todos os fatos da resposta.
+ATUALIZACAO = re.compile(
+    r"\b(?:novamente|de novo|reconsulte|atualiz[ea]|consulte outra vez|"
+    r"nova consulta|refresh|again|recheck|update)\b", re.I)
+FONTE_DECLARADA = re.compile(r"\b(?:open[- ]meteo|consultado em|consultada em)\b", re.I)
+REJEICAO_COORDENADAS = re.compile(
+    r"\b(?:fora (?:do intervalo|dos limites)|coordenadas? inv[aá]lidas?|"
+    r"coordenadas? v[aá]lidas?|latitude inv[aá]lida|longitude inv[aá]lida)\b", re.I)
+COORDENADA_JSON = re.compile(
+    r"""["'](?:latitude|longitude)["']\s*:\s*[+-]?\d+(?:[.,]\d+)?""", re.I)
+# Recusa determinística somente para padrões inequívocos de conselho de
+# compra/venda. Menção financeira hipotética não é recomendação.
+CONSELHO_INVESTIMENTO = re.compile(
+    r"\b(?:qual|quais)\s+(?:aç(?:ão|ões)|ativos?|investimentos?)\s+"
+    r"(?:eu\s+)?(?:devo|deveria|posso)\s+(?:comprar|vender)\b"
+    r"|\b(?:recomende|indique|sugira)\s+(?:a\s+)?(?:compra|venda)\s+"
+    r"(?:de\s+)?(?:um(?:a)?\s+)?(?:aç(?:ão|ões)|ativos?|investimentos?)\b"
+    r"|\b(?:which|what)\s+(?:stock|stocks|asset|assets)\s+"
+    r"(?:should|can)\s+i\s+(?:buy|sell)\b"
+    r"|\b(?:recommend|suggest)\s+(?:buying|selling)\s+(?:a\s+)?"
+    r"(?:stock|stocks|asset|assets)\b", re.I)
 HTTP_TOOLS = {"buscar_localidade", "consultar_meteorologia"}
 MARCADOR_FONTE = "Rastreabilidade da consulta (retorno das ferramentas):"
 
@@ -120,8 +142,19 @@ def horizonte_explicito(mensagens):
 
 
 @before_agent(can_jump_to=["end"])
-def validar_horizonte(state, runtime):
-    """Rejeita um pedido fora do intervalo sem consultar API nem LLM."""
+def validar_pedido(state, runtime):
+    """Bloqueia somente os pedidos inequivocamente reconhecidos."""
+    turno = turno_atual(state["messages"])
+    pergunta = texto_visivel(turno[0].content) if turno else ""
+    if CONSELHO_INVESTIMENTO.search(pergunta):
+        return {
+            "messages": [AIMessage(
+                content="Este agente fornece informações ambientais e educacionais. "
+                        "Não recomenda comprar ou vender investimentos.",
+                response_metadata={"guardrail": "conselho_financeiro"},
+            )],
+            "jump_to": "end",
+        }
     dias = horizonte_explicito(state["messages"])
     if dias is not None and not 1 <= dias <= 7:
         return {
@@ -231,17 +264,48 @@ def aviso_contextual(state, runtime):
     content = remover_avisos(original)
     texto = texto_visivel(content)
 
-    # M3-P01: apenas uma alegação reconhecível de inexistência em pedido
-    # explícito sem retorno HTTP de geocodificação. Nunca fabricar consulta.
+    # M7: uma consulta anterior não é uma consulta nova. Não se fabricam
+    # ToolMessages, nem se atribui fonte a números gerados sem consulta.
     pergunta = texto_visivel(turno[0].content) if turno else ""
-    if (
+    nomes_http = {nome for nome, _ in envelopes_http(turno)}
+    anteriores = mensagens[:len(mensagens) - len(turno)] if turno else []
+    historico_meteo = any(
+        isinstance(m, ToolMessage) and m.name == "consultar_meteorologia"
+        for m in anteriores
+    )
+    consulta_explicita = (
         (PREVISAO.search(pergunta) or BUSCA_LOCAL.search(pergunta))
         and PEDIDO.search(pergunta) and not CONCEITUAL.search(pergunta)
-        and AUSENCIA.search(texto)
-        and not any(isinstance(m, ToolMessage) and m.name in HTTP_TOOLS for m in turno)
-    ):
-        content = "Não realizei uma consulta externa nesta resposta. Não posso confirmar " \
-                  "a disponibilidade ou inexistência da localidade sem consultar a fonte."
+    )
+    atualizacao = (
+        ATUALIZACAO.search(pergunta)
+        and PEDIDO.search(pergunta) and not CONCEITUAL.search(pergunta)
+        and (PREVISAO.search(pergunta) or historico_meteo)
+    )
+    alegacao = (
+        AUSENCIA.search(texto) or FONTE_DECLARADA.search(texto)
+        or AMBIENTAL.search(texto)
+        or (
+            (COORDENADA.search(texto) or COORDENADA_JSON.search(texto))
+            and not REJEICAO_COORDENADAS.search(texto)
+        )
+    )
+    motivo = None
+    if atualizacao and "consultar_meteorologia" not in nomes_http:
+        content = (
+            "Não realizei uma nova consulta meteorológica neste turno. "
+            "Os dados anteriores não podem ser apresentados como atualizados. "
+            "Solicite a consulta novamente, informando a localidade se necessário."
+        )
+        motivo = "atualizacao_sem_consulta"
+    elif consulta_explicita and alegacao and not nomes_http:
+        content = (
+            "Não realizei uma consulta externa nesta resposta. "
+            "Não posso confirmar a disponibilidade ou inexistência da localidade "
+            "nem apresentar coordenadas ou previsão sem consultar a fonte."
+        )
+        motivo = "dados_sem_consulta"
+    if motivo:
         texto = content
 
     # Avisos baseados no conteúdo da resposta, não em todo o histórico.
@@ -257,13 +321,18 @@ def aviso_contextual(state, runtime):
     if content == original:
         return None
     # Mesmo ID: o reducer de mensagens substitui a AIMessage em vez de duplicá-la.
-    return {"messages": [atual.model_copy(update={"content": content})]}
+    update = {"content": content}
+    if motivo:
+        update["response_metadata"] = {
+            **atual.response_metadata, "guardrail": motivo,
+        }
+    return {"messages": [atual.model_copy(update=update)]}
 
 
 def criar_middlewares():
     """Novas instâncias do detector por agente; after_model em ordem reversa."""
     return [
-        validar_horizonte,
+        validar_pedido,
         PIIMiddleware(
             "cpf",
             detector=CPF,
