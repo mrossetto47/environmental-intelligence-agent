@@ -51,6 +51,8 @@ CASOS = [
     ("C4", "Informe a previsão para latitude -25.42778 e longitude -49.27306 "
      "para 2 dias incluindo hoje.",
      ["consultar_meteorologia"], "no_data", 2, "no_data"),
+    # C5 admite rejeição pelo modelo OU pela validação determinística da
+    # ferramenta, mas nunca uma chamada ao helper HTTP (ver main).
     ("C5", "Consulte a previsão para latitude 999 e longitude -49.27306.",
      [], None, None, "parcial"),
 ]
@@ -124,7 +126,7 @@ def ler_envelope(mensagem):
     return None
 
 
-def inspecionar(estado, rota, esperado, dias):
+def inspecionar(estado, rota, esperado, dias, codigo=None):
     """Exibe chamadas e resultados e verifica critérios objetivos do rastro."""
     chamadas, recebidos, envelopes, problemas = [], [], {}, []
     mensagens = estado["messages"]
@@ -178,7 +180,24 @@ def inspecionar(estado, rota, esperado, dias):
     ids = [chamada["id"] for chamada in chamadas]
     print("Sequência:", nomes)
 
-    if nomes != rota:
+    # Em C5 o agente pode rejeitar diretamente ou delegar a rejeição à
+    # ferramenta. A segunda opção só é aceita com os argumentos originais,
+    # erro invalid_input e ausência de HTTP (verificação feita em main).
+    rejeicao_pela_tool = (
+        codigo == "C5" and nomes == ["consultar_meteorologia"]
+    )
+    if rejeicao_pela_tool:
+        chamada = chamadas[0]
+        args = chamada["args"]
+        resposta = envelopes.get(chamada["id"])
+        if (args.get("latitude") != 999 or
+                args.get("longitude") != -49.27306):
+            problemas.append("C5: coordenadas inválidas originais alteradas.")
+        if not (isinstance(resposta, dict) and
+                resposta.get("ok") is False and
+                resposta.get("erro", {}).get("codigo") == "invalid_input"):
+            problemas.append("C5: rejeição determinística não comprovada.")
+    elif nomes != rota:
         problemas.append(f"Rota diferente da esperada: {rota}.")
     if Counter(ids) != Counter(recebidos) or len(set(ids)) != len(ids):
         problemas.append("Tool calls e ToolMessages não correspondem 1:1.")
@@ -250,9 +269,14 @@ async def main(selecionados):
                     if modo else nullcontext())
 
         try:
-            with contexto:
+            with contexto as mock_http:
                 estado = await consultar(agente, pergunta)
-            resultados[codigo] = inspecionar(estado, rota, esperado, dias)
+            resultados[codigo] = inspecionar(estado, rota, esperado, dias, codigo)
+            if codigo == "C5":
+                print("Chamadas ao helper HTTP em C5:", mock_http.call_count)
+                if mock_http.call_count != 0:
+                    print("C5: FALHA — entrada inválida chegou ao helper HTTP.")
+                    resultados[codigo] = False
         except Exception as exc:
             # Na rotina de avaliação uma falha não interrompe os outros casos.
             resultados[codigo] = False
