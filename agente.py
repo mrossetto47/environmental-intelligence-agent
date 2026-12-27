@@ -1,7 +1,13 @@
-"""Configuração do agente ambiental e execução de uma consulta independente."""
+"""Agente ambiental: consultas independentes e sessões persistentes."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from langchain.agents import create_agent
 from langchain_ollama import ChatOllama
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from ferramentas import buscar_localidade_tool, consultar_meteorologia_tool
 from cliente_mcp import carregar_ferramentas_mcp
@@ -105,10 +111,11 @@ explícitas do usuário foram preservadas.
 MODELO = "qwen3:8b"
 OLLAMA_URL = "http://127.0.0.1:11434"
 LIMITE_RECURSAO = 12
+BANCO_PADRAO = Path(__file__).resolve().parent / "runtime" / "checkpoints.sqlite"
 
 
-async def criar_agente():
-    """Descobre a ferramenta MCP e cria o agente com as três ferramentas."""
+async def criar_agente(checkpointer=None):
+    """Cria um único agente; sem saver, cada consulta é independente."""
     ferramentas_mcp = await carregar_ferramentas_mcp()
     llm = ChatOllama(
         model=MODELO,
@@ -123,16 +130,75 @@ async def criar_agente():
         model=llm,
         tools=[buscar_localidade_tool, consultar_meteorologia_tool, *ferramentas_mcp],
         system_prompt=SYSTEM_PROMPT,
+        checkpointer=checkpointer,
     )
 
 
-async def consultar(agente, pergunta: str):
-    """Executa uma consulta sem memória persistente e devolve o estado."""
+def configuracao_thread(nome: str):
+    """O nome identifica a thread; não autentica a identidade do usuário."""
+    if not isinstance(nome, str) or not nome.strip():
+        raise ValueError("Informe um nome não vazio.")
+    return {"configurable": {"thread_id": nome.strip()},
+            "recursion_limit": LIMITE_RECURSAO}
+
+
+@asynccontextmanager
+async def abrir_agente(banco=BANCO_PADRAO):
+    """Mantém o SQLite aberto durante todas as invocações da sessão."""
+    caminho = Path(banco).expanduser().resolve()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    async with AsyncSqliteSaver.from_conn_string(str(caminho)) as saver:
+        # A conexão é encerrada inclusive se houver exceção na sessão.
+        await saver.setup()
+        yield await criar_agente(checkpointer=saver)
+
+
+async def consultar(agente, pergunta: str, *, nome: str | None = None):
+    """Envia só a nova mensagem; o checkpointer recupera o histórico."""
     if not isinstance(pergunta, str) or not pergunta.strip():
         raise ValueError("Informe uma pergunta não vazia.")
-
-    # Uma entrada nova para cada invocação; não antecipamos o checkpointer.
+    # Sem nome: exclusivamente o fluxo independente M3/M4, sem saver.
+    config = (configuracao_thread(nome) if nome is not None
+              else {"recursion_limit": LIMITE_RECURSAO})
     return await agente.ainvoke(
         {"messages": [{"role": "user", "content": pergunta.strip()}]},
-        config={"recursion_limit": LIMITE_RECURSAO},
+        config=config,
     )
+
+
+async def conversar(banco):
+    """Interface mínima para demonstrar o requisito de nome e reinício."""
+    print("Environmental Intelligence Agent — finalidade educacional.")
+    print("Use um nome fictício nos testes; as conversas ficam salvas em disco.")
+    while True:
+        try:
+            nome = input("Nome: ").strip()
+        except EOFError:
+            return
+        if nome:
+            break
+        print("Informe um nome não vazio.")
+    async with abrir_agente(banco) as agente:
+        print("Sessão aberta. Digite /sair para encerrar.")
+        while True:
+            try:
+                pergunta = input("Você: ").strip()
+            except EOFError:
+                break
+            if pergunta == "/sair":
+                break
+            if not pergunta:
+                continue
+            estado = await consultar(agente, pergunta, nome=nome)
+            print("Agente:", estado["messages"][-1].content)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=BANCO_PADRAO,
+                        help="Arquivo SQLite da sessão")
+    args = parser.parse_args()
+    try:
+        asyncio.run(conversar(args.db))
+    except KeyboardInterrupt:
+        print("\nSessão encerrada.")
