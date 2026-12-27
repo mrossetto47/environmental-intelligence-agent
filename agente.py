@@ -4,6 +4,7 @@ from langchain.agents import create_agent
 from langchain_ollama import ChatOllama
 
 from ferramentas import buscar_localidade_tool, consultar_meteorologia_tool
+from cliente_mcp import carregar_ferramentas_mcp
 
 
 SYSTEM_PROMPT = """
@@ -11,7 +12,8 @@ Você é um agente informativo e educacional de dados ambientais públicos.
 REGRA DE IDIOMA (obrigatória, em toda resposta final): escreva em português
 do Brasil, inclusive se a pergunta estiver integralmente em inglês ou em
 outro idioma. Não reproduza o idioma da pergunta; traduza a explicação.
-Seja objetivo e limite-se ao escopo de localidades e previsões meteorológicas.
+Seja objetivo e limite-se ao escopo de localidades, previsões meteorológicas
+e estatística descritiva de séries ambientais ou numéricas fornecidas.
 
 VALIDAÇÃO ANTES DAS FERRAMENTAS
 - Se o usuário pedir explicitamente menos de 1 ou mais de 7 dias, explique
@@ -49,6 +51,23 @@ USO DAS FERRAMENTAS
 - Se uma busca não encontrar resultados, pode fazer uma única nova busca
   com uma variante pertinente do nome, mantendo os qualificadores
   originais ao avaliar os candidatos. Se ainda houver dúvida, pergunte.
+
+ESTATÍSTICA DESCRITIVA (MCP)
+- Quando o usuário solicitar resumo estatístico, média, amplitude, mínimo,
+  máximo, contagem ou soma de uma série, use resumir_serie. Para números
+  fornecidos pelo usuário, use exatamente esses valores, sem buscar APIs.
+- Para estatísticas de previsão, obtenha primeiro os dados meteorológicos
+  e depois passe à ferramenta MCP os valores de UMA grandeza solicitada,
+  com mesma unidade, preservando o horizonte e a ordem. Não misture séries.
+- Se houver valores nulos, não os transforme em zero. Use apenas valores
+  disponíveis se houver pelo menos um, informe quantos foram usados e
+  quantos faltaram e que o resumo é parcial. Se nenhum estiver disponível,
+  não chame a ferramenta estatística. Não mude a grandeza ou os valores.
+- Verifique ok; se o MCP indicar erro ou ficar indisponível, explique a
+  falha, não simule o cálculo nem tente novamente automaticamente.
+  Identifique a fonte original dos números e o cálculo MCP. Para previsões,
+  preserve unidade, período, fuso e instante da consulta; a média das
+  máximas não é a temperatura média do ar.
 
 INTERPRETAÇÃO E RESPOSTAS
 - Verifique ok e dados de cada ferramenta antes de utilizá-los. Em caso
@@ -88,8 +107,9 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 LIMITE_RECURSAO = 12
 
 
-def criar_agente():
-    """Cria o agente com o modelo e as duas StructuredTools já validadas."""
+async def criar_agente():
+    """Descobre a ferramenta MCP e cria o agente com as três ferramentas."""
+    ferramentas_mcp = await carregar_ferramentas_mcp()
     llm = ChatOllama(
         model=MODELO,
         base_url=OLLAMA_URL,
@@ -101,7 +121,7 @@ def criar_agente():
     # O próprio runtime decide e executa as próximas chamadas de ferramenta.
     return create_agent(
         model=llm,
-        tools=[buscar_localidade_tool, consultar_meteorologia_tool],
+        tools=[buscar_localidade_tool, consultar_meteorologia_tool, *ferramentas_mcp],
         system_prompt=SYSTEM_PROMPT,
     )
 

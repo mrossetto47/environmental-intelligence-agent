@@ -18,6 +18,7 @@ from langchain.messages import AIMessage, ToolMessage
 
 import ferramentas
 from agente import criar_agente, consultar
+from cliente_mcp import MCPIndisponivelError
 
 
 # (Identificador, pergunta, sequência esperada, estado/código da última tool,
@@ -250,7 +251,11 @@ def inspecionar(estado, rota, esperado, dias, codigo=None):
 
 async def main(selecionados):
     """Executa consultas independentes e registra todas as ocorrências."""
-    agente = criar_agente()
+    try:
+        agente = await criar_agente()
+    except MCPIndisponivelError as exc:
+        print("INICIALIZAÇÃO MCP FALHOU:", exc)
+        return False
     resultados = {}
 
     for codigo, pergunta, rota, esperado, dias, modo in CASOS:
